@@ -1,2 +1,3 @@
 debian/allow-no-graphical-session-target.patch
 debian/doc-Use-system-copy-of-Inter-Variable-font.patch
+debian/use-libsndfile-for-sound-validation.patch
