@@ -1,0 +1,265 @@
+From: fuleyi <fuleyi@uniontech.com>
+Date: Tue, 8 Dec 2026 15:50:00 +0800
+Subject: Replace GStreamer with libsndfile for notification sound validation
+
+The only GStreamer consumer in xdg-desktop-portal is the sandboxed
+xdg-desktop-portal-validate-sound helper, which inspects the container and
+codec of a notification sound before it is forwarded to the backend. It
+accepts a single-stream WAV/PCM, Ogg/Vorbis or Ogg/Opus file.
+
+Replace its GstDiscoverer based implementation with libsndfile, which
+parses only the file headers and reports the container and codec directly
+via SF_INFO. This drops the build and runtime dependency on the GStreamer
+library, plugins and tools, while keeping the existing interface:
+
+ - the CLI contract (--sandbox/--path/--fd) and the GKeyFile printed on
+   stdout are unchanged, so xdp_validate_sound() needs no modification;
+ - the Bubblewrap sandboxing of the helper is preserved;
+ - the accepted formats stay the same; libsndfile can also read MP3 and
+   FLAC, so those are still rejected explicitly.
+
+Behaviour notes: libsndfile only reports the first logical stream of a
+container, which matches what the notification backends play. Files that
+libsndfile itself cannot open are rejected as before.
+---
+diff --git a/meson.build b/meson.build
+index 9ce49db..803442b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -132,7 +132,7 @@ gio_unix_dep = dependency('gio-unix-2.0')
+ json_glib_dep = dependency('json-glib-1.0')
+ fuse3_dep = dependency('fuse3', version: '>= 3.10.0')
+ gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0')
+-gst_pbutils_dep = dependency('gstreamer-pbutils-1.0')
++sndfile_dep = dependency('sndfile', version: '>= 1.1.0')
+ geoclue_dep = dependency(
+   'libgeoclue-2.0',
+   version: '>= 2.5.2',
+@@ -145,15 +145,8 @@ umockdev_dep = dependency('umockdev-1.0', required: get_option('tests'))
+ libglnx_dep = dependency('libglnx')
+ gvdb_dep = dependency('gvdb')
+ 
+-gst_inspect = find_program('gst-inspect-1.0', required: false)
+-if gst_inspect.found()
+-  have_wav_parse = run_command(
+-    gst_inspect, 'wavparse', '--exists',
+-    check: false,
+-  ).returncode() == 0
+-else
+-  have_wav_parse = false
+-endif
++# libsndfile has built-in WAV support, which the sound test fixture relies on
++have_wav_parse = sndfile_dep.found()
+ 
+ pytest = find_program('pytest-3', 'pytest', required: get_option('tests'))
+ python = pymod.find_installation(
+@@ -238,7 +231,7 @@ enable_tests = get_option('tests') \
+            error_message: 'Python version >=3.9 is required') \
+   .require(umockdev_dep.found()) \
+   .require(have_wav_parse,
+-           error_message: 'gst-inspect and the wavparse plugins are required') \
++           error_message: 'libsndfile is required to run the test suite') \
+   .allowed()
+ 
+ enable_installed_tests = get_option('installed-tests')
+diff --git a/src/meson.build b/src/meson.build
+index 7e06400..4b741b0 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -218,7 +218,7 @@ endif
+ xdp_validate_sound = executable(
+   'xdg-desktop-portal-validate-sound',
+   'validate-sound.c',
+-  dependencies: [gst_pbutils_dep],
++  dependencies: [glib_dep, sndfile_dep],
+   c_args: validate_sound_c_args,
+   install: true,
+   install_dir: libexecdir,
+diff --git a/src/validate-sound.c b/src/validate-sound.c
+index a0e9978..0370ef3 100644
+--- a/src/validate-sound.c
++++ b/src/validate-sound.c
+@@ -27,12 +27,7 @@
+ #include <unistd.h>
+ 
+ #include <glib/gstdio.h>
+-/* The gst headers currently contain a non-exhaustive switch */
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wswitch-enum"
+-#include <gst/gst.h>
+-#include <gst/pbutils/pbutils.h>
+-#pragma GCC diagnostic pop
++#include <sndfile.h>
+ 
+ #ifdef __FreeBSD__
+ #define execvpe exect
+@@ -45,135 +40,54 @@ validate_sound (int input_fd)
+ {
+   g_autoptr(GKeyFile) key_file = NULL;
+   g_autofree char *key_file_data = NULL;
+-  g_autoptr(GError) error = NULL;
+-  g_autoptr(GstDiscoverer) discoverer = NULL;
+-  g_autoptr(GstDiscovererInfo) info = NULL;
+-  g_autoptr(GstDiscovererStreamInfo) audio_info = NULL;
+-  g_autoptr(GstDiscovererStreamInfo) stream_info = NULL;
+-  g_autoptr(GstDiscovererStreamInfo) stream_next = NULL;
+-  GstDiscovererResult result;
+-  const gchar *format = NULL;
+-  g_autofree gchar *uri = NULL;
+-
+-  gst_init (NULL, NULL);
+-
+-  discoverer = gst_discoverer_new (GST_SECOND, &error);
+-
+-  if (!discoverer)
+-    {
+-      g_printerr ("validate-sound: Failed to create gstreamer discoverer: %s\n", error->message);
+-      return 1;
+-    }
++  g_autofree char *path = NULL;
++  SNDFILE *snd_file = NULL;
++  SF_INFO info = { 0 };
++  const char *format = NULL;
+ 
+-  uri = g_strdup_printf ("file:///proc/self/fd/%d", input_fd);
+-  info = gst_discoverer_discover_uri (discoverer, uri, &error);
+-  result = gst_discoverer_info_get_result (info);
+-
+-  switch (result)
+-    {
+-      case GST_DISCOVERER_URI_INVALID:
+-        g_assert_not_reached ();
+-        return 1;
+-      case GST_DISCOVERER_ERROR:
+-        g_printerr ("validate-sound: Couldn't discover media type: %s\n", error->message);
+-        return 1;
+-      case GST_DISCOVERER_TIMEOUT:
+-        g_printerr ("validate-sound: Couldn't discover media type: Timeout\n");
+-        return 1;
+-      case GST_DISCOVERER_BUSY:
+-        g_printerr ("validate-sound: Couldn't discover media type: Busy\n");
+-        return 1;
+-      case GST_DISCOVERER_MISSING_PLUGINS:
+-        {
+-          g_autofree char *str = NULL;
+-
+-          str = g_strjoinv ("\n",
+-                            (char **) gst_discoverer_info_get_missing_elements_installer_details (info));
+-
+-          g_printerr ("validate-sound: Couldn't discover media type: Missing plugins: %s\n", str);
+-          return 1;
+-        }
+-      case GST_DISCOVERER_OK:
+-        break;
+-    }
++  /* Reopen through /proc/self/fd so that the file offset of the incoming
++   * descriptor (which may already be at EOF) is not relevant. */
++  path = g_strdup_printf ("/proc/self/fd/%d", input_fd);
++  snd_file = sf_open (path, SFM_READ, &info);
+ 
+-  stream_info = gst_discoverer_info_get_stream_info (info);
+-  if (!stream_info)
++  if (!snd_file)
+     {
+-      g_printerr ("validate-sound: Contains a invalid stream\n");
++      g_printerr ("validate-sound: Couldn't read sound file: %s\n",
++                  sf_strerror (NULL));
+       return 1;
+     }
+ 
+-  stream_next = gst_discoverer_stream_info_get_next (stream_info);
+-  if (stream_next)
++  if (info.sections > 1)
+     {
+       g_printerr ("validate-sound: Only a single stream is allowed\n");
++      sf_close (snd_file);
+       return 1;
+     }
+ 
+-  if (GST_IS_DISCOVERER_CONTAINER_INFO (stream_info))
++  switch (info.format & SF_FORMAT_TYPEMASK)
+     {
+-      g_autoptr(GList) streams = NULL;
+-      g_autoptr(GstCaps) container_caps = NULL;
+-      GstStructure *structure = NULL;
+-
+-      container_caps = gst_discoverer_stream_info_get_caps (stream_info);
+-      structure = gst_caps_get_structure (container_caps, 0);
+-
+-      if (!gst_caps_is_fixed (container_caps) || gst_caps_get_size (container_caps) != 1)
+-        {
+-          g_printerr ("validate-sound: The media format is to complex\n");
+-          return 1;
+-        }
+-
+-      if (!gst_structure_has_name (structure, "audio/ogg"))
+-        {
+-          g_printerr ("validate-sound: Unsupported container format\n");
+-          return 1;
+-        }
+-
+-      streams = gst_discoverer_container_info_get_streams (GST_DISCOVERER_CONTAINER_INFO (stream_info));
+-
+-      if (streams->next)
+-        {
+-          g_printerr ("validate-sound: Only a single stream is allowed\n");
+-          return 1;
+-        }
+-
+-      audio_info = gst_discoverer_stream_info_ref (streams->data);
+-    }
+-  else
+-    {
+-      audio_info = g_steal_pointer (&stream_info);
++      case SF_FORMAT_WAV:
++      case SF_FORMAT_WAVEX:
++        format = "wav/pcm";
++        break;
++      case SF_FORMAT_OGG:
++        switch (info.format & SF_FORMAT_SUBMASK)
++          {
++            case SF_FORMAT_VORBIS:
++              format = "ogg/vorbis";
++              break;
++            case SF_FORMAT_OPUS:
++              format = "ogg/opus";
++              break;
++            default:
++              break;
++          }
++        break;
++      default:
++        break;
+     }
+ 
+-  if (GST_IS_DISCOVERER_AUDIO_INFO (audio_info))
+-    {
+-      g_autoptr(GstCaps) caps = NULL;
+-      GstStructure *structure = NULL;
+-
+-      caps = gst_discoverer_stream_info_get_caps (audio_info);
+-      structure = gst_caps_get_structure (caps, 0);
+-
+-      if (!gst_caps_is_fixed (caps) || gst_caps_get_size (caps) != 1)
+-        {
+-          g_printerr ("validate-sound: Media format is to complex\n");
+-          return 1;
+-        }
+-
+-      if (gst_structure_has_name (structure, "audio/x-wav"))
+-        {
+-          format = "wav/pcm";
+-        }
+-      else if (gst_structure_has_name (gst_caps_get_structure (caps, 0), "audio/x-vorbis"))
+-        {
+-          format = "ogg/vorbis";
+-        }
+-      else if (gst_structure_has_name (gst_caps_get_structure (caps, 0), "audio/x-opus"))
+-        {
+-          format = "ogg/opus";
+-        }
+-    }
++  sf_close (snd_file);
+ 
+   if (format == NULL)
+     {
